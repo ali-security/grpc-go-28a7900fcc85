@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -267,6 +268,9 @@ func (s) TestParsedTarget_WithCustomDialer(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.target, func(t *testing.T) {
+			if runtime.GOOS == "windows" && (test.target == "unix:/a/b/c" || test.target == "unix:///a/b/c") {
+				t.Skip("Skipping on windows: the unix resolver rebuilds absolute paths via filepath, which does not yield unix:///a/b/c on windows")
+			}
 			addrCh := make(chan string, 1)
 			dialer := func(_ context.Context, address string) (net.Conn, error) {
 				addrCh <- address

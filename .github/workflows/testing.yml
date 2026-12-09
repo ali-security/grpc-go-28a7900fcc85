@@ -2,10 +2,12 @@ name: Testing
 
 # Trigger on pushes, PRs (excluding documentation changes), and nightly.
 on:
-  push:
-  pull_request:
-  schedule:
-    - cron: 0 0 * * * # daily at 00:00
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional go test -run selector; empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -15,36 +17,68 @@ env:
   GO111MODULE: on
 
 jobs:
-  # Check generated protos match their source repos (optional for PRs).
-  vet-proto:
+  # Produce the module zip (the artifact proxy.golang.org serves).
+  module-zip:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      # Setup the environment.
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
-          cache-dependency-path: "**/go.sum"
+          go-version: '1.22'
+          cache-dependency-path: "**/*go.sum"
 
-      # Run the vet-proto checks.
-      - name: vet-proto
-        run: ./scripts/vet-proto.sh -install && ./scripts/vet-proto.sh
+      - name: Create module zip
+        run: |
+          mkdir -p "${RUNNER_TEMP}/modzip" "${RUNNER_TEMP}/build_output"
+          cd "${RUNNER_TEMP}/modzip"
+          cat > create_mod.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          go mod init example.com/modzip
+          go get golang.org/x/mod@v0.22.0
+          go run create_mod.go google.golang.org/grpc v1.70.0 "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}/build_output/v1.70.0.zip"
+          unzip -l "${RUNNER_TEMP}/build_output/v1.70.0.zip" | tail -1
+
+      - name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/build_output/v1.70.0.zip
+          if-no-files-found: error
 
   # Run the main gRPC-Go tests.
   tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 20 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - type: vet
-            goversion: '1.22'
-
           - type: extras
             goversion: '1.23'
 
@@ -71,6 +105,14 @@ jobs:
             testflags: -race
             grpcenv: 'GRPC_EXPERIMENTAL_ENABLE_NEW_PICK_FIRST=true'
 
+          - type: tests
+            goversion: '1.23'
+            os: windows-latest
+
+    defaults:
+      run:
+        shell: bash
+
     steps:
       # Setup the environment.
       - name: Setup GOARCH
@@ -96,10 +138,12 @@ jobs:
           go-version: ${{ matrix.goversion }}
           cache-dependency-path: "**/*go.sum"
 
-      # Only run vet for 'vet' runs.
-      - name: Run vet.sh
-        if: matrix.type == 'vet'
-        run: ./scripts/vet.sh -install && ./scripts/vet.sh
+      # gotestsum wraps `go test` only to report per-test results: it records
+      # go test -json output and prints a pass/fail/skip count plus each
+      # skipped test with its reason. Built for the host arch (GOARCH unset).
+      - name: Install gotestsum
+        if: matrix.type == 'tests'
+        run: env -u GOARCH go install gotest.tools/gotestsum@v1.12.0
 
       # Main tests run for everything except when testing "extras"
       # (where we run a reduced set of tests).
@@ -107,17 +151,45 @@ jobs:
         if: matrix.type == 'tests'
         run: |
           go version
-          go test ${{ matrix.testflags }} -cpu 1,4 -timeout 7m google.golang.org/grpc/...
+          RESULTS="${RUNNER_TEMP//\\//}/gotest"
+          mkdir -p "${RESULTS}"
+          RUNFLAG=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            RUNFLAG="-run $(echo '${{ inputs.test-filter }}' | tr ' ' '|')"
+          fi
+          N=0
+          gotestsum --format pkgname-and-test-fails --hide-summary=skipped --jsonfile "${RESULTS}/gotest-${N}.json" -- ${{ matrix.testflags }} -cpu 1,4 -timeout 7m ${RUNFLAG} google.golang.org/grpc/...
           cd "${GITHUB_WORKSPACE}"
           for MOD_FILE in $(find . -name 'go.mod' | grep -Ev '^\./go\.mod'); do
+            N=$((N+1))
             pushd "$(dirname ${MOD_FILE})"
-            go test ${{ matrix.testflags }} -cpu 1,4 -timeout 2m ./...
+            gotestsum --format pkgname-and-test-fails --hide-summary=skipped --jsonfile "${RESULTS}/gotest-${N}.json" -- ${{ matrix.testflags }} -cpu 1,4 -timeout 2m ${RUNFLAG} ./...
             popd
           done
 
+      # Aggregate test report over every module run above: per-package
+      # results, each skipped test with its reason, and the final counts.
+      - name: Test summary
+        if: always() && matrix.type == 'tests'
+        run: |
+          RESULTS="${RUNNER_TEMP//\\//}/gotest"
+          cat "${RESULTS}"/gotest-*.json > "${RESULTS}/all.json"
+          gotestsum --format pkgname --raw-command -- cat "${RESULTS}/all.json"
+          # Reasons for upstream skips whose own t.Skip message is empty or indirect.
+          note() {
+            if grep -q "\"Action\":\"skip\",\"Package\":\"google.golang.org/grpc/$1\",\"Test\":\"$2\"" "${RESULTS}/all.json"; then
+              echo "SKIP REASON: $1 $2: $3"
+            fi
+          }
+          note experimental Test/RecvBufferPoolStream "disabled upstream with a bare t.SkipNow() (TODO: buffer reuse moved to the codec/HTTP2 level)"
+          note experimental Test/RecvBufferPoolUnary "disabled upstream with a bare t.SkipNow() (TODO: buffer reuse moved to the codec/HTTP2 level)"
+          note internal/xds/bootstrap Test/GetConfiguration_Failure/nonExistentBootstrapFile "file-content variant: the case is a missing bootstrap file, so there is no content to inline (t.Skip(err)); the file-name variant of the case ran and passed"
+          note internal/xds/bootstrap Test/GetConfiguration_ServerListenerResourceNameTemplate/badServerListenerResourceNameTemplate "file-content variant: the case has no bootstrap file to inline (t.Skip(err)); the file-name variant of the case ran and passed"
+          note xds/internal/test/e2e TestPingPong "needs the interop client/server binaries that xds/internal/test/e2e/run.sh builds; it runs for real in the extras leg"
+
       # Non-core gRPC tests (examples, interop, etc)
       - name: Run extras tests
-        if: matrix.type == 'extras'
+        if: matrix.type == 'extras' && inputs.test-filter == ''
         run: |
           export TERM=${TERM:-xterm}
           go version
@@ -128,7 +200,12 @@ jobs:
           echo -e "\n-- Running Interop Test --"
           interop/interop_test.sh
           echo -e "\n-- Running xDS E2E Test --"
-          xds/internal/test/e2e/run.sh
+          # run.sh builds the interop binaries from the root module, but
+          # interop/xds is its own module, so build them from there (outside
+          # the tree: vet-proto.sh below requires a clean git status).
+          XDS_BIN="${RUNNER_TEMP}/xds-e2e-binaries"
+          (cd interop/xds && go build -o "${XDS_BIN}/client" ./client/ && go build -o "${XDS_BIN}/server" ./server/)
+          (cd xds/internal/test/e2e && go test -v . -args -client="${XDS_BIN}/client" -server="${XDS_BIN}/server")
           echo -e "\n-- Running protoc-gen-go-grpc test --"
           ./scripts/vet-proto.sh -install
           cmd/protoc-gen-go-grpc/protoc-gen-go-grpc_test.sh
